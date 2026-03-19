@@ -95,9 +95,11 @@ interface TriInfo { edges: [V2, V2][]; dashed: boolean }
 
 function traceBeam(
   origin: V2, dir: V2, tris: TriInfo[], maxBounces: number, maxDist: number
-): { pts: V2[]; energies: number[] } {
-  const pts: V2[] = [origin];
-  const energies: number[] = [1.0];
+): { pts: V2[]; energies: number[]; hitIndices: number[] } {
+  // Coarse path: hit points + escape
+  const coarsePts: V2[] = [origin];
+  const coarseE: number[] = [1.0];
+  const hitIndices: number[] = [];
   let o = origin;
   let d = dir;
   let energy = 1.0;
@@ -116,14 +118,10 @@ function traceBeam(
     }
 
     if (!best) {
-      // No more hits — smooth multi-step fade-out tail
+      // Escape — add a far endpoint for the tail
       const tailLen = maxDist * 0.45;
-      const steps = 6;
-      for (let s = 1; s <= steps; s++) {
-        const frac = s / steps;
-        pts.push(vadd(o, vscale(d, tailLen * frac)));
-        energies.push(energy * Math.pow(1 - frac, 1.8));
-      }
+      coarsePts.push(vadd(o, vscale(d, tailLen)));
+      coarseE.push(0);
       break;
     }
 
@@ -131,8 +129,9 @@ function traceBeam(
     energy *= Math.max(0, 1 - best.t / (maxDist * 1.2));
     if (energy < 0.03) break;
 
-    pts.push(best.pt);
-    energies.push(energy);
+    coarsePts.push(best.pt);
+    coarseE.push(energy);
+    hitIndices.push(coarsePts.length - 1);
 
     const cosA = Math.abs(vdot(d, best.n));
     const angle = Math.acos(Math.min(1, cosA));
@@ -151,7 +150,28 @@ function traceBeam(
     o = vadd(best.pt, vscale(d, 1));
   }
 
-  return { pts, energies };
+  // Subdivide coarse segments into dense smooth path
+  const SUB = 20;
+  const pts: V2[] = [];
+  const energies: number[] = [];
+  const denseHits: number[] = [];
+
+  for (let i = 0; i < coarsePts.length - 1; i++) {
+    const a = coarsePts[i], bPt = coarsePts[i + 1];
+    const eA = coarseE[i], eB = coarseE[i + 1];
+    // Include endpoint (s=SUB) so hit dots land exactly on the surface
+    for (let s = 0; s <= SUB; s++) {
+      const f = s / SUB;
+      pts.push(v2(a.x + (bPt.x - a.x) * f, a.y + (bPt.y - a.y) * f));
+      energies.push(eA + (eB - eA) * f);
+    }
+    // The endpoint of this segment is the surface contact
+    if (hitIndices.includes(i + 1)) {
+      denseHits.push(pts.length - 1);
+    }
+  }
+
+  return { pts, energies, hitIndices: denseHits };
 }
 
 /* ── Geometry renderers for each panel ── */
@@ -348,7 +368,7 @@ function drawTriangles(
   const beamDir = vnorm(vsub(v2(cx, cy), beamOrigin));
   const maxDist = Math.hypot(w, h) * 0.8;
 
-  const { pts, energies } = traceBeam(beamOrigin, beamDir, tris, 10, maxDist);
+  const { pts, energies, hitIndices } = traceBeam(beamOrigin, beamDir, tris, 10, maxDist);
 
   // Draw emitter glow at origin
   const pulse = 0.7 + Math.sin(t * 3) * 0.3;
@@ -367,7 +387,7 @@ function drawTriangles(
     ctx.fill();
   }
   ctx.fillStyle = light
-    ? `rgba(200, 170, 30, ${emitA})`
+    ? `rgba(33, 63, 186, ${emitA})`
     : `rgba(255, 240, 100, ${emitA})`;
   ctx.beginPath();
   ctx.arc(beamOrigin.x, beamOrigin.y, 3 + pulse * 2, 0, Math.PI * 2);
@@ -392,7 +412,7 @@ function drawTriangles(
 
     // Core beam
     ctx.strokeStyle = light
-      ? `rgba(180, 150, 20, ${a})`
+      ? `rgba(33, 63, 186, ${a})`
       : `rgba(255, 230, 80, ${a})`;
     ctx.lineWidth = 2.5 * e;
     ctx.beginPath();
@@ -401,15 +421,15 @@ function drawTriangles(
     ctx.stroke();
   }
 
-  // Flare dots at hit points (skip first origin and last escape)
-  for (let i = 1; i < pts.length - 1; i++) {
-    const e = energies[i];
+  // Flare dots only at surface contact points
+  for (const hi of hitIndices) {
+    const e = energies[hi];
     const a = e * beamAlpha;
     ctx.fillStyle = light
-      ? `rgba(200, 170, 30, ${a * 0.8})`
+      ? `rgba(33, 63, 186, ${a * 0.8})`
       : `rgba(255, 240, 100, ${a * 0.8})`;
     ctx.beginPath();
-    ctx.arc(pts[i].x, pts[i].y, 3 * e, 0, Math.PI * 2);
+    ctx.arc(pts[hi].x, pts[hi].y, 3 * e, 0, Math.PI * 2);
     ctx.fill();
   }
 }
@@ -731,9 +751,15 @@ function Home() {
       {/* Wordmark */}
       <header className="wordmark">
         <div className={`logo${activePanel !== 0 ? " logo--idle" : ""}`}>
-          <span className="logo-o">o</span>1 <span>lab</span>
+          <span
+            className="logo-o"
+            style={light && activePanel === 0 ? { color: "#213FBA" } : undefined}
+          >o</span>1 <span>lab</span>
         </div>
-        <p className="subline">{subline}</p>
+        <p
+          className="subline"
+          style={light && activePanel === 2 ? { color: "#213FBA" } : undefined}
+        >{subline}</p>
       </header>
 
       {/* Three panels */}
