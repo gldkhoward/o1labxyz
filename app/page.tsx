@@ -39,6 +39,121 @@ function geoColor(hover: number, light: boolean, base = 0.08, hoverAdd = 0.35) {
   return `rgba(217, 184, 52, ${base + hover * hoverAdd})`;
 }
 
+/* ── Vector / ray‑tracing helpers for beam ── */
+interface V2 { x: number; y: number }
+function v2(x: number, y: number): V2 { return { x, y }; }
+function vadd(a: V2, b: V2): V2 { return { x: a.x + b.x, y: a.y + b.y }; }
+function vsub(a: V2, b: V2): V2 { return { x: a.x - b.x, y: a.y - b.y }; }
+function vscale(v: V2, s: number): V2 { return { x: v.x * s, y: v.y * s }; }
+function vdot(a: V2, b: V2): number { return a.x * b.x + a.y * b.y; }
+function vlen(v: V2): number { return Math.sqrt(v.x * v.x + v.y * v.y); }
+function vnorm(v: V2): V2 {
+  const l = vlen(v);
+  return l > 1e-10 ? { x: v.x / l, y: v.y / l } : { x: 0, y: -1 };
+}
+
+function getTriVerts(cx: number, cy: number, size: number, rotation: number): V2[] {
+  const verts: V2[] = [];
+  for (let i = 0; i < 3; i++) {
+    const a = rotation + (i * Math.PI * 2) / 3 - Math.PI / 2;
+    verts.push({ x: cx + Math.cos(a) * size, y: cy + Math.sin(a) * size });
+  }
+  return verts;
+}
+
+function triEdges(v: V2[]): [V2, V2][] {
+  return [[v[0], v[1]], [v[1], v[2]], [v[2], v[0]]];
+}
+
+/** Ray–segment intersection. Returns null or { t, pt, n } where n faces the ray. */
+function rayEdgeHit(
+  o: V2, d: V2, a: V2, b: V2
+): { t: number; pt: V2; n: V2 } | null {
+  const e = vsub(b, a);
+  const denom = d.x * e.y - d.y * e.x;
+  if (Math.abs(denom) < 1e-8) return null;
+  const diff = vsub(a, o);
+  const t = (diff.x * e.y - diff.y * e.x) / denom;
+  const s = (diff.x * d.y - diff.y * d.x) / denom;
+  if (t < 0.5 || s < 0 || s > 1) return null;
+  const pt = vadd(o, vscale(d, t));
+  let n = vnorm(v2(-e.y, e.x));
+  if (vdot(n, d) > 0) n = v2(-n.x, -n.y);
+  return { t, pt, n };
+}
+
+function reflectDir(d: V2, n: V2): V2 {
+  return vnorm(vsub(d, vscale(n, 2 * vdot(d, n))));
+}
+
+function refractDir(d: V2, n: V2, bend: number): V2 {
+  const r = reflectDir(d, n);
+  return vnorm(vadd(vscale(d, 1 - bend), vscale(r, bend)));
+}
+
+interface TriInfo { edges: [V2, V2][]; dashed: boolean }
+
+function traceBeam(
+  origin: V2, dir: V2, tris: TriInfo[], maxBounces: number, maxDist: number
+): { pts: V2[]; energies: number[] } {
+  const pts: V2[] = [origin];
+  const energies: number[] = [1.0];
+  let o = origin;
+  let d = dir;
+  let energy = 1.0;
+  let totalDist = 0;
+
+  for (let b = 0; b < maxBounces && energy > 0.03; b++) {
+    let best: { t: number; pt: V2; n: V2; dashed: boolean } | null = null;
+
+    for (const tri of tris) {
+      for (const [a, bv] of tri.edges) {
+        const hit = rayEdgeHit(o, d, a, bv);
+        if (hit && (!best || hit.t < best.t)) {
+          best = { ...hit, dashed: tri.dashed };
+        }
+      }
+    }
+
+    if (!best) {
+      // No more hits — smooth multi-step fade-out tail
+      const tailLen = maxDist * 0.45;
+      const steps = 6;
+      for (let s = 1; s <= steps; s++) {
+        const frac = s / steps;
+        pts.push(vadd(o, vscale(d, tailLen * frac)));
+        energies.push(energy * Math.pow(1 - frac, 1.8));
+      }
+      break;
+    }
+
+    totalDist += best.t;
+    energy *= Math.max(0, 1 - best.t / (maxDist * 1.2));
+    if (energy < 0.03) break;
+
+    pts.push(best.pt);
+    energies.push(energy);
+
+    const cosA = Math.abs(vdot(d, best.n));
+    const angle = Math.acos(Math.min(1, cosA));
+
+    if (best.dashed) {
+      d = refractDir(d, best.n, 0.12);
+      energy *= 0.9;
+    } else if (angle > Math.PI / 4) {
+      d = reflectDir(d, best.n);
+      energy *= 0.88;
+    } else {
+      d = refractDir(d, best.n, 0.25);
+      energy *= 0.82;
+    }
+
+    o = vadd(best.pt, vscale(d, 1));
+  }
+
+  return { pts, energies };
+}
+
 /* ── Geometry renderers for each panel ── */
 
 function drawCircles(
@@ -201,21 +316,102 @@ function drawTriangles(
   ctx.strokeStyle = geoColor(hover, light);
   ctx.lineWidth = 1.5;
 
-  // Main triangle pointing up
+  // Triangle parameters
   const size1 = base + Math.sin(t * 0.6) * base * 0.05;
   const angle1 = t * 0.15;
-  drawTriangle(ctx, cx, cy, size1, angle1);
-
-  // Second triangle, rotated offset
-  ctx.setLineDash([4, 6]);
   const size2 = base * 0.65 + Math.sin(t * 0.8 + 1) * base * 0.04;
-  drawTriangle(ctx, cx, cy, size2, angle1 + Math.PI / 6);
-  ctx.setLineDash([]);
-
-  // Small inner triangle
+  const angle2 = angle1 + Math.PI / 6;
   const size3 = base * 0.3 + Math.sin(t * 1.0 + 2) * base * 0.03;
-  drawTriangle(ctx, cx, cy, size3, -angle1);
+  const angle3 = -angle1;
 
+  // Draw the three triangles (same visual as before)
+  drawTriangle(ctx, cx, cy, size1, angle1);
+  ctx.setLineDash([4, 6]);
+  drawTriangle(ctx, cx, cy, size2, angle2);
+  ctx.setLineDash([]);
+  drawTriangle(ctx, cx, cy, size3, angle3);
+
+  // === Light beam ===
+  const verts1 = getTriVerts(cx, cy, size1, angle1);
+  const verts2 = getTriVerts(cx, cy, size2, angle2);
+  const verts3 = getTriVerts(cx, cy, size3, angle3);
+
+  const tris: TriInfo[] = [
+    { edges: triEdges(verts1), dashed: false },
+    { edges: triEdges(verts2), dashed: true },
+    { edges: triEdges(verts3), dashed: false },
+  ];
+
+  // Beam origin: bottom of panel, gentle horizontal sweep
+  const beamX = cx + Math.sin(t * 0.25) * base * 0.3;
+  const beamOrigin = v2(beamX, h - 5);
+  const beamDir = vnorm(vsub(v2(cx, cy), beamOrigin));
+  const maxDist = Math.hypot(w, h) * 0.8;
+
+  const { pts, energies } = traceBeam(beamOrigin, beamDir, tris, 10, maxDist);
+
+  // Draw emitter glow at origin
+  const pulse = 0.7 + Math.sin(t * 3) * 0.3;
+  const emitA = (0.2 + hover * 0.5) * pulse;
+
+  if (!light) {
+    const grad = ctx.createRadialGradient(
+      beamOrigin.x, beamOrigin.y, 0,
+      beamOrigin.x, beamOrigin.y, 20
+    );
+    grad.addColorStop(0, `rgba(255, 220, 50, ${emitA * 0.6})`);
+    grad.addColorStop(1, `rgba(255, 220, 50, 0)`);
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(beamOrigin.x, beamOrigin.y, 20, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = light
+    ? `rgba(200, 170, 30, ${emitA})`
+    : `rgba(255, 240, 100, ${emitA})`;
+  ctx.beginPath();
+  ctx.arc(beamOrigin.x, beamOrigin.y, 3 + pulse * 2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Draw beam segments
+  const beamAlpha = 0.15 + hover * 0.6;
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const e = (energies[i] + energies[i + 1]) / 2;
+    const a = e * beamAlpha;
+
+    // Wide glow (dark mode only)
+    if (!light) {
+      ctx.strokeStyle = `rgba(255, 220, 50, ${a * 0.25})`;
+      ctx.lineWidth = 8 * e;
+      ctx.beginPath();
+      ctx.moveTo(pts[i].x, pts[i].y);
+      ctx.lineTo(pts[i + 1].x, pts[i + 1].y);
+      ctx.stroke();
+    }
+
+    // Core beam
+    ctx.strokeStyle = light
+      ? `rgba(180, 150, 20, ${a})`
+      : `rgba(255, 230, 80, ${a})`;
+    ctx.lineWidth = 2.5 * e;
+    ctx.beginPath();
+    ctx.moveTo(pts[i].x, pts[i].y);
+    ctx.lineTo(pts[i + 1].x, pts[i + 1].y);
+    ctx.stroke();
+  }
+
+  // Flare dots at hit points (skip first origin and last escape)
+  for (let i = 1; i < pts.length - 1; i++) {
+    const e = energies[i];
+    const a = e * beamAlpha;
+    ctx.fillStyle = light
+      ? `rgba(200, 170, 30, ${a * 0.8})`
+      : `rgba(255, 240, 100, ${a * 0.8})`;
+    ctx.beginPath();
+    ctx.arc(pts[i].x, pts[i].y, 3 * e, 0, Math.PI * 2);
+    ctx.fill();
+  }
 }
 
 function drawTriangle(
