@@ -15,7 +15,7 @@ const spaceMono = Space_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "o1 lab — From Zero to One",
+  title: "lab",
   description:
     "The gateway to o1 lab. Access the space, browse shared resources, or shop components and gear.",
 };
